@@ -18,14 +18,24 @@ declare(strict_types=1);
     var PAYZEN_REFRESH_TOKEN = true;
     var PAYZEN_MOBILE_CHECKOUT = false;
     var PAYZEN_IS_POPIN = false;
+    var PAYZEN_PARTIAL_PAYMENT = false;
+    var PAYZEN_RESTORE_CART_PROMISE = null;
+    var PAYZEN_CART_RESTORED = false;
+    var PAYZEN_PAYMENT_IN_PROGRESS = false;
+
+    function getActivePaymentMethodCode() {
+        const activeMethod = hyvaCheckout?.payment?.getActive?.();
+
+        return activeMethod?.code ?? activeMethod?.getCode?.();
+    }
 
     /**
      * trigger form token update if address data or shipping method changes.
      */
     function handleDataUpdated() {
-        const paymentMethodCode = (hyvaCheckout?.payment?.getActive()?.getCode());
+        const paymentMethodCode = getActivePaymentMethodCode();
 
-        if (paymentMethodCode && (PAYZEN_REFRESH_TOKEN === true)) {
+        if ((paymentMethodCode === PAYZEN_STANDARD) && (PAYZEN_REFRESH_TOKEN === true)) {
             updateFormToken();
         }
     }
@@ -64,6 +74,10 @@ declare(strict_types=1);
     }, { once: true });
 
     window.addEventListener('magewire:update', event => {
+        if (PAYZEN_PAYMENT_IN_PROGRESS) {
+            handlePlaceOrderButton(true);
+        }
+
         let payzenEavFields = document.querySelectorAll('[class*="field-payzen"]');
         payzenEavFields.forEach(element => element.remove());
 
@@ -91,7 +105,7 @@ declare(strict_types=1);
                 updateFormToken();
             }
         } else {
-            let method = (hyvaCheckout?.payment?.getActive()?.getCode());
+            let method = getActivePaymentMethodCode();
             if (! method || method !== PAYZEN_STANDARD) {
                 return;
             }
@@ -113,7 +127,7 @@ declare(strict_types=1);
             return;
         }
 
-        method = (hyvaCheckout?.payment?.getActive()?.getCode());
+        let method = getActivePaymentMethodCode();
         if (! method) {
             method = sessionStorage.getItem('payzen_payment_method');
             if (method == PAYZEN_STANDARD) {
@@ -134,46 +148,17 @@ declare(strict_types=1);
         }
     });
 
-    /**
-     * trigger form update if address data change.
-     */
-    window.addEventListener('checkout:payment:method-activate', event => {
-        const tempMethod = event?.detail?.method;
-        const method = (typeof tempMethod === 'string' ? tempMethod : '') ?? '';
+    hyvaCheckout.payment.after(() => {
+        const method = {
+            async uninitialize() {
+                // Navigation can remove the popup without firing onPopinClosed.
+                if (PAYZEN_PARTIAL_PAYMENT) {
+                    await restorePaymentCart();
+                } else {
+                    PAYZEN_REFRESH_TOKEN = true;
+                }
+            },
 
-         if ((typeof (KR) == 'undefined') || (method !== PAYZEN_STANDARD)) {
-            sessionStorage.removeItem('payzen_payment_method');
-
-            let activeMethod = hyvaCheckout?.payment?.getActive()?.getCode();
-            if (activeMethod && (activeMethod == PAYZEN_STANDARD)) {
-                hyvaCheckout.payment.method = null;
-            }
-
-            if (method !== PAYZEN_STANDARD) {
-                return;
-            }
-        }
-
-        if (document.getElementById('payzen-standard-id')) {
-            document.getElementById('payzen-standard-id').addEventListener("click", (event) => {
-                payzenStandardUpdateBlock('id');
-            });
-
-            document.getElementById('payzen-standard-cc').addEventListener("click", (event) => {
-                payzenStandardUpdateBlock('cc');
-            });
-
-            function payzenStandardUpdateBlock(blockId) {
-                let fields = document.querySelectorAll('[class*="payzen-standard-' + blockId + '-block"]');
-                fields.forEach(element => element.style.display = 'none');
-
-                fields = document.querySelectorAll('[class*="payzen-standard-' + (blockId == 'id' ? 'cc' : 'id') + '-block"]');
-                fields.forEach(element => element.style.display = 'block');
-                document.querySelector('input[name="payment[payzen_standard_use_identifier]"]').value = (blockId == 'id' ? '0' : '1');
-            }
-        }
-
-        hyvaCheckout.payment.activate(PAYZEN_STANDARD, {
             async placeOrder() {
                 if (typeof (KR) === 'undefined') {
                     return await hyvaCheckout.main.getWireComponent().placeOrder();
@@ -187,19 +172,19 @@ declare(strict_types=1);
                 let validateForm = isCardsFormExpanded && (selectedPaymentMethod == 'CARDS');
                 if (validateForm) {
                     // Expanded card form is selected, let's check form validity.
-                    KR.validateForm().then(function(v) {
-                        submitPayment();
-                    }).catch(function(v) {
+                    try {
+                        await KR.validateForm();
+                    } catch (v) {
                         // Reactivate "Place order" button to allow other payment attempts.
                         handlePlaceOrderButton(false);
 
                         var result = v.result;
 
                         return result.doOnError();
-                    });
-                } else {
-                    submitPayment();
+                    }
                 }
+
+                return submitPayment();
             },
 
             async validate() {
@@ -238,29 +223,99 @@ declare(strict_types=1);
             placeOrderViaJs() {
                 return (typeof (KR) !== 'undefined');
             }
-        });
+        };
+
+        hyvaCheckout.payment.registerMethod({ code: PAYZEN_STANDARD, method: method });
+    });
+
+    /**
+     * trigger form update if address data change.
+     */
+    window.addEventListener('checkout:payment:method-activate', event => {
+        const tempMethod = event?.detail?.method;
+        const method = (typeof tempMethod === 'string' ? tempMethod : '') ?? '';
+
+         if ((typeof (KR) == 'undefined') || (method !== PAYZEN_STANDARD)) {
+            sessionStorage.removeItem('payzen_payment_method');
+
+            let activeMethod = getActivePaymentMethodCode();
+            if (activeMethod && (activeMethod == PAYZEN_STANDARD)) {
+                hyvaCheckout.payment.method = null;
+            }
+
+            if (method !== PAYZEN_STANDARD) {
+                return;
+            }
+        }
+
+        if (document.getElementById('payzen-standard-id')) {
+            document.getElementById('payzen-standard-id').addEventListener("click", (event) => {
+                payzenStandardUpdateBlock('id');
+            });
+
+            document.getElementById('payzen-standard-cc').addEventListener("click", (event) => {
+                payzenStandardUpdateBlock('cc');
+            });
+
+            function payzenStandardUpdateBlock(blockId) {
+                let fields = document.querySelectorAll('[class*="payzen-standard-' + blockId + '-block"]');
+                fields.forEach(element => element.style.display = 'none');
+
+                fields = document.querySelectorAll('[class*="payzen-standard-' + (blockId == 'id' ? 'cc' : 'id') + '-block"]');
+                fields.forEach(element => element.style.display = 'block');
+                document.querySelector('input[name="payment[payzen_standard_use_identifier]"]').value = (blockId == 'id' ? '0' : '1');
+            }
+        }
 
         if (PAYZEN_REFRESH_TOKEN === true) {
             updateFormToken();
         }
     });
 
-    function submitPayment() {
-        PAYZEN_REFRESH_TOKEN = false;
+    async function submitPayment() {
+        if (PAYZEN_PAYMENT_IN_PROGRESS) {
+            return false;
+        }
 
-        // Place the order.
-        if (PAYZEN_PLACE_ORDER === true) {
-            hyvaCheckout.main.getWireComponent().placeOrder()
-            .then(() => {
-                return hyvaCheckout.config.isSetFlag('navigator.finished') || false
-            }).then(async result => {
-                if (result) {
-                    PAYZEN_PLACE_ORDER = false;
-                    setOrderToken();
+        PAYZEN_PAYMENT_IN_PROGRESS = true;
+        handlePlaceOrderButton(true);
+        let paymentStarted = false;
+
+        try {
+            await PAYZEN_RESTORE_CART_PROMISE;
+            PAYZEN_REFRESH_TOKEN = false;
+
+            // Place the order.
+            if (PAYZEN_PLACE_ORDER === true) {
+                if (PAYZEN_CART_RESTORED) {
+                    PAYZEN_CART_RESTORED = false;
+
+                    // Cart unchanged since the restored order was placed: pay that order instead of creating a new one.
+                    let component = Magewire.find('<?= $escaper->escapeJs($block->getNameInLayout()) ?>');
+                    await component.reuseRestoredOrder();
+                    if (component.orderReused) {
+                        PAYZEN_PLACE_ORDER = false;
+                        paymentStarted = await setOrderToken();
+                        return paymentStarted;
+                    }
                 }
-            });
-        } else if (PAYZEN_PLACE_ORDER === false) {
-            submitKR();
+
+                await hyvaCheckout.main.getWireComponent().placeOrder();
+                if (hyvaCheckout.config.isSetFlag('navigator.finished')) {
+                    PAYZEN_PLACE_ORDER = false;
+                    paymentStarted = await setOrderToken();
+                }
+            } else if (PAYZEN_PLACE_ORDER === false) {
+                submitKR();
+                paymentStarted = true;
+            }
+
+            return paymentStarted;
+        } finally {
+            PAYZEN_PAYMENT_IN_PROGRESS = false;
+            if (! paymentStarted) {
+                handlePlaceOrderButton(false);
+            }
         }
     }
 
@@ -289,7 +344,7 @@ declare(strict_types=1);
         }
     }
 
-    function updateFormToken() {
+    async function updateFormToken() {
         if (typeof (KR) == 'undefined') {
             return;
         }
@@ -300,6 +355,8 @@ declare(strict_types=1);
         }
 
         PAYZEN_REFRESH_TOKEN = false;
+
+        await PAYZEN_RESTORE_CART_PROMISE;
 
         var popin = document.getElementsByClassName('kr-popin-button');
         if (popin.length == 0) {
@@ -374,7 +431,9 @@ declare(strict_types=1);
                 await KR.onFormReady(async () => {
                     hideSmartformButton(data['restPopin']);
 
-                    handlePlaceOrderButton(false);
+                    if (! PAYZEN_PAYMENT_IN_PROGRESS) {
+                        handlePlaceOrderButton(false);
+                    }
 
                     await KR.smartForm.onClick((data) => {
                         if (data.action === "methodSelected") {
@@ -383,7 +442,7 @@ declare(strict_types=1);
 
                         if (PAYZEN_PLACE_ORDER === true) {
                             component.setLogSrc("Smartform Native Button");
-                            submitPayment(KR);
+                            submitPayment().catch(error => console.error('Payment attempt failed:', error));
 
                             return false;
                         } else if (PAYZEN_PLACE_ORDER === false) {
@@ -415,9 +474,8 @@ declare(strict_types=1);
     }
 
     function manageError(e) {
-        PAYZEN_REFRESH_TOKEN = true;
-
         if (PAYZEN_PLACE_ORDER === true) {
+            PAYZEN_REFRESH_TOKEN = true;
             return false;
         }
 
@@ -425,23 +483,52 @@ declare(strict_types=1);
 
         hideSmartformButton('0');
 
-        let component = Magewire.find('<?= $escaper->escapeJs($block->getNameInLayout()) ?>');
-        component.restoreCart().then(() => {
-            console.log('Cart restored.');
-
+        if (PAYZEN_PARTIAL_PAYMENT) {
+            // Other parts must be paid on the current order, keep its token.
+            PAYZEN_REFRESH_TOKEN = false;
             return true;
-        });
+        }
+
+        return restorePaymentCart();
+    }
+
+    /**
+     * Restore the cart so that a new order is created on next attempt if the cart changed.
+     */
+    function restorePaymentCart() {
+        if (PAYZEN_PLACE_ORDER === true) {
+            PAYZEN_REFRESH_TOKEN = true;
+            return Promise.resolve();
+        }
+
+        if (! PAYZEN_RESTORE_CART_PROMISE) {
+            let component = Magewire.find('<?= $escaper->escapeJs($block->getNameInLayout()) ?>');
+            PAYZEN_RESTORE_CART_PROMISE = component.restoreCart().then(() => {
+                if (component.cartRestored) {
+                    PAYZEN_PLACE_ORDER = true;
+                    PAYZEN_PARTIAL_PAYMENT = false;
+                    PAYZEN_CART_RESTORED = true;
+                    console.log('Cart restored.');
+                }
+            }).finally(() => {
+                PAYZEN_RESTORE_CART_PROMISE = null;
+                PAYZEN_REFRESH_TOKEN = ! PAYZEN_PARTIAL_PAYMENT;
+            });
+        }
+
+        return PAYZEN_RESTORE_CART_PROMISE;
     }
 
     function setOrderToken() {
         return new Promise(async (resolve, reject) => {
             let component = Magewire.find('<?= $escaper->escapeJs($block->getNameInLayout()) ?>');
             component.setOrderToken().then(() => {
-                hyvaCheckout.navigation.disableButtonPlaceOrder();
+                handlePlaceOrderButton(true);
 
                 let data = component.paymentData;
                 if (data['restFormToken'] == false) {
                     handlePlaceOrderButton(true);
+
                     resolve(false);
 
                     return;
@@ -461,29 +548,36 @@ declare(strict_types=1);
                     payzenFormConfig
                 ).then(
                     function(v) {
-                        resolve(true);
                         KR = v.KR;
 
                         KR.onPopinClosed(function(e) {
-                            manageError(e)
+                            handlePlaceOrderButton(false);
+                            resolve(false);
+
+                            return restorePaymentCart();
                         });
 
+                        let paymentPending = true;
                         KR.onFormReady(() => {
-                            submitKR();
+                            if (paymentPending) {
+                                paymentPending = false;
+                                submitKR();
+                                resolve(true);
+                            }
 
                             hideSmartformButton(data['restPopin']);
                         });
 
                         KR.onOrderUpdate(function(callback) {
                             if (callback._name && callback._name === 'billingPartialPayment') {
-                                component.restoreCart().then(() => {
-                                    handlePlaceOrderButton(false);
-                                    console.log('Cart restored.');
-                                });
+                                PAYZEN_PARTIAL_PAYMENT = true;
+                                PAYZEN_REFRESH_TOKEN = false;
+                                handlePlaceOrderButton(false);
                             }
                         });
 
                         KR.onError(function(e) {
+                            resolve(false);
                             if (!e.metadata.hasOwnProperty('answer')) {
                                 return manageError(e);
                             }
@@ -519,10 +613,10 @@ declare(strict_types=1);
                         });
                     }
                  ).catch(function (e) {
-                     reject();
+                     reject(e);
                      return manageError(e);
                  });
-             });
+             }, reject);
         });
     }
 
@@ -533,5 +627,25 @@ declare(strict_types=1);
             KR.openSelectedPaymentMethod();
         }
     }
+
+    /**
+     * Hyvä cannot resolve our method once the order is placed (inactive quote), so the next part
+     * of a partial payment is submitted on the existing order without going through Hyvä's place order.
+     */
+    function handlePartialPaymentClick(event) {
+        if ((PAYZEN_PARTIAL_PAYMENT !== true) || (PAYZEN_PLACE_ORDER !== false)) {
+            return;
+        }
+
+        if (! event.target?.closest?.(PAYZEN_PLACE_ORDER_BUTTON)) {
+            return;
+        }
+
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        submitKR();
+    }
+
+    document.addEventListener('click', handlePartialPaymentClick, true);
 </script>
 <?php $hyvaCsp->registerInlineScript() ?>

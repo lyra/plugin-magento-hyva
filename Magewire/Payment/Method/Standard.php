@@ -14,12 +14,20 @@ namespace Lyranetwork\PayzenHyva\Magewire\Payment\Method;
 
 use Magento\Checkout\Model\Session;
 use Magento\Quote\Api\CartRepositoryInterface;
+use Magento\Quote\Model\Quote;
+use Magento\Sales\Model\Order;
 use Magewirephp\Magewire\Component;
 use \Lyranetwork\Payzen\Model\StandardConfigProvider as ConfigProvider;
 use \Lyranetwork\Payzen\Helper\Data as Data;
 
 class Standard extends Payzen
 {
+    const RESTORED_ORDER_ID = 'payzen_restored_order_id';
+    const RESTORED_CART_DATA = 'payzen_restored_cart_data';
+
+    public $cartRestored = false;
+    public $orderReused = false;
+
     private $dataHelper;
     private $method;
 
@@ -64,6 +72,7 @@ class Standard extends Payzen
 
     public function restoreCart(): void
     {
+        $this->cartRestored = false;
         $checkout = $this->dataHelper->getCheckout();
         $lastIncrementId = $checkout->getData(Data::LAST_REAL_ID);
         if (! $lastIncrementId) {
@@ -76,6 +85,9 @@ class Standard extends Payzen
         if ($quote->getId() && ! $quote->getIsActive() && ($this->method->getConfigData('rest_attempts') !== '0')) {
             $checkout->setData(Data::LAST_REAL_ID, null);
 
+            // Snapshot cart before any change, its stored totals are still those of the placed order.
+            $cartData = $this->getCartData($quote);
+
             $this->dataHelper->log("Restore cart for order #{$order->getIncrementId()} to allow more payment attempts.");
             $quote->setIsActive(true)->setReservedOrderId(null);
             $this->cartRepository->save($quote);
@@ -83,7 +95,72 @@ class Standard extends Payzen
             // To comply with Magento\Checkout\Model\Session::restoreQuote() method.
             $checkout->replaceQuote($quote)->unsLastRealOrderId();
             $this->eventManager->dispatch('restore_quote', ['order' => $order, 'quote' => $quote]);
+            $checkout->setData(self::RESTORED_ORDER_ID, $order->getIncrementId());
+            $checkout->setData(self::RESTORED_CART_DATA, $cartData);
+            $this->cartRestored = true;
         }
+    }
+
+    /**
+     * Reuse the order of the restored cart instead of creating a new one if the cart did not change.
+     */
+    public function reuseRestoredOrder(): void
+    {
+        $this->orderReused = false;
+        $checkout = $this->dataHelper->getCheckout();
+        $incrementId = $checkout->getData(self::RESTORED_ORDER_ID);
+        $cartData = $checkout->getData(self::RESTORED_CART_DATA);
+        $checkout->setData(self::RESTORED_ORDER_ID, null);
+        $checkout->setData(self::RESTORED_CART_DATA, null);
+        if (! $incrementId || ! $cartData) {
+            return;
+        }
+
+        $order = $this->dataHelper->getOrderByIncrementId($incrementId);
+        $quote = $this->checkoutSession->getQuote();
+        if (! $order || ! $order->getId() || ! $this->canReuseOrder($order)
+            || ! $quote->getId() || ((int) $order->getQuoteId() !== (int) $quote->getId())) {
+            return;
+        }
+
+        $quote->collectTotals();
+        if ($this->getCartData($quote) !== $cartData) {
+            $this->dataHelper->log("Cart changed since order #{$incrementId} was placed, a new order will be created.");
+            return;
+        }
+
+        $quote->setIsActive(false)->setReservedOrderId($order->getIncrementId());
+        $this->cartRepository->save($quote);
+
+        // Same session data as Magento\Quote\Model\QuoteManagement::placeOrder().
+        $checkout->setData(Data::LAST_REAL_ID, $order->getIncrementId());
+        $checkout->setLastQuoteId($quote->getId())
+            ->setLastSuccessQuoteId($quote->getId())
+            ->setLastOrderId($order->getId())
+            ->setLastRealOrderId($order->getIncrementId())
+            ->setLastOrderStatus($order->getStatus());
+
+        $this->dataHelper->log("Cart unchanged, reuse order #{$incrementId} for new payment attempt.");
+        $this->orderReused = true;
+    }
+
+    private function canReuseOrder(Order $order): bool
+    {
+        if ($order->getState() === Order::STATE_PENDING_PAYMENT) {
+            return true;
+        }
+
+        // An accepted payment on a cancelled order un-cancels it only if "update order" option is enabled.
+        return ($order->getState() === Order::STATE_CANCELED)
+            && ($this->method->getConfigData('rest_update_order') == '1');
+    }
+
+    /**
+     * Payment token data of the cart, encoded to be compared between two payment attempts.
+     */
+    private function getCartData(Quote $quote): string
+    {
+        return base64_encode(serialize($this->method->getRestApiFormTokenData($quote)));
     }
 
     public function setLogSrc($src)

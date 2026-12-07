@@ -1,3 +1,8 @@
+1.1.3, 2026-12-07:
+- Bug fix: Fix payment form refresh after shipping method change.
+- Bug fix: Fix payment form refresh after cart change.
+- Bug fix: Fix order creation after cart change.
+
 1.1.2, 2026-10-13:
 - Bug fix: Fix error related to partial payment.
 - Bug fix: Fix payment by redirection for standard sub-method.
